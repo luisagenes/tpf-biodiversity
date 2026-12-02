@@ -24,6 +24,7 @@ suppressPackageStartupMessages({
   library(tibble)
   library(ggplot2)
   library(igraph)
+  library(ks)
 })
 
 dir.create("outputs", showWarnings = FALSE)
@@ -54,7 +55,6 @@ sites <- list(
 # Sinônimos aplicados ANTES de consultar o GBIF (casos conhecidos em
 # que a grafia da base de interações não casa com a das comunidades).
 SINONIMOS_ANIMAIS <- c(
-  "Chelonoidis denticulata" = "Chelonoidis denticulatus",   # grafia do NeoFrugivory
   "Alouatta clamitans"      = "Alouatta guariba",
   "Cebus nigritus"          = "Sapajus nigritus"
 )
@@ -112,6 +112,7 @@ padronizar_plantas <- function(x, cache = "outputs/cache_tax_plantas.rds") {
 # ------------------------------------------------------------
 # Leitura dos dados
 # ------------------------------------------------------------
+
 ler_comunidades <- function(arq = "data/comunidades_clean.csv") {
   read_csv(arq, show_col_types = FALSE,
            col_select = c(group, order, family, species, location_status,
@@ -145,42 +146,10 @@ ler_atfrug <- function(arq = "data/ATLANTIC_frugivory.csv") {
     mutate(fonte = "ATLANTIC-frugivory")
 }
 
-# NeoFrugivory (Fuzessy & Pizo 2025) — região Neotropical inteira.
-# Usado SÓ para as espécies pedidas em `especies` (ex.: o jabuti, que não
-# tem nenhum registro no ATLANTIC-frugivory), para não mudar a definição
-# das redes do 04.
-ler_neofrugivory <- function(especies, dir = "data/NeoFrugivory") {
-  ler <- function(f) read_tsv(file.path(dir, f), col_types = cols(.default = "c"), show_col_types = FALSE)
-  vert <- ler("Vertebrates.txt") %>% distinct(vertebrate_sp_paper, .keep_all = TRUE)
-  pl   <- ler("Plants.txt") %>% distinct(Plant_sp_paper, .keep_all = TRUE)
-  ler("Interactions.txt") %>%
-    left_join(vert %>% select(Animal_sp_paper = vertebrate_sp_paper, sp = vertebrate_sp_current),
-              by = "Animal_sp_paper") %>%
-    left_join(pl %>% select(Plant_sp_paper, planta_genero = Plant_genus_current), by = "Plant_sp_paper") %>%
-    mutate(sp = str_replace_all(coalesce(sp, Animal_sp_paper), "_", " "),
-           frug = coalesce(unname(SINONIMOS_ANIMAIS[sp]), sp)) %>%
-    filter(frug %in% especies, !is.na(planta_genero), planta_genero != "NA") %>%
-    mutate(frug = padronizar_animais(frug)) %>%
-    group_by(frug) %>% mutate(n_estudos_frug = n_distinct(Study)) %>%
-    group_by(frug, planta_genero) %>%
-    summarise(n_registros = n(), n_estudos = n_distinct(Study),
-              n_estudos_frug = first(n_estudos_frug), .groups = "drop") %>%
-    mutate(fonte = "NeoFrugivory")
-}
-
-# Interações: ATLANTIC-frugivory + NeoFrugivory só pra quem não tem
-# nenhum registro no ATLANTIC-frugivory e foi pedido em `completar_com_neo`.
-ler_interacoes <- function(completar_com_neo = character(0)) {
-  int <- ler_atfrug()
-  completar <- setdiff(completar_com_neo, int$frug)
-  if (length(completar)) {
-    neo <- ler_neofrugivory(completar)
-    sem <- setdiff(completar, neo$frug)
-    if (length(sem)) message("Sem interações nem no NeoFrugivory: ", paste(sem, collapse = ", "))
-    int <- bind_rows(int, neo)
-  }
-  int
-}
+# Rede por gênero de planta: SÓ ATLANTIC-frugivory, sem exceções
+# (decisão de 24/11/2026). Espécies sem registro no ATLANTIC-frugivory
+# ficam fora dessas redes.
+ler_interacoes <- function() ler_atfrug()
 
 # ------------------------------------------------------------
 # Presença por site e redes
@@ -195,21 +164,182 @@ plantas_site <- function(com, locs) {
   filtrar_site(com, locs) %>% filter(group == "plants") %>% pull(genero) %>% unique()
 }
 
-# `forcar`: frugívoros tratados como presentes mesmo sem registro em
-# comunidades (ex.: o jabuti — comunidades não tem répteis).
-rede_site <- function(int, com, locs, forcar = character(0)) {
+rede_site <- function(int, com, locs) {
   int %>%
-    filter(frug %in% union(frugivoros_site(com, locs), forcar),
+    filter(frug %in% frugivoros_site(com, locs),
            planta_genero %in% plantas_site(com, locs)) %>%
     distinct(frug, planta_genero)
 }
 
-para_matriz <- function(el) {
-  el <- distinct(el, frug, planta_genero)
-  m <- unclass(table(factor(el$frug), factor(el$planta_genero)))
+para_matriz <- function(el, col_planta = NULL) {
+  if (is.null(col_planta)) col_planta <- if ("planta" %in% names(el)) "planta" else "planta_genero"
+  el <- distinct(el, frug, .data[[col_planta]])
+  m <- unclass(table(factor(el$frug), factor(el[[col_planta]])))
   m[m > 0] <- 1
   storage.mode(m) <- "numeric"
   m
+}
+
+# ------------------------------------------------------------
+# Rede ESPÉCIE x ESPÉCIE (frugívoro espécie x planta espécie)
+# ------------------------------------------------------------
+# Nesta resolução, um par interage se os
+# dois co-ocorrem no site E a interação foi registrada em QUALQUER uma de
+# três fontes — ATLANTIC-frugivory, NeoFrugivory (Fuzessy & Pizo 2025) ou
+# Fricke et al. 2022 (meta-rede global de Fricke & Svenning 2020; ver
+# ler_fricke_especie()). As redes por GÊNERO de planta
+# (acima, scripts 04, 06–08) continuam só com o ATLANTIC-frugivory.
+#
+# Todos os nomes passam pela mesma padronização (GBIF / Flora do Brasil)
+# usada nas comunidades, então o cruzamento é por nome padronizado.
+# Plantas sem epíteto (ex.: "Miconia sp.") ficam de fora nesta resolução.
+
+eh_binomio <- function(x) !is.na(x) & str_detect(x, "^[A-Z][a-z]+ [a-z-]+$") &
+  !str_detect(x, " (sp|spp|cf|aff|indet)$")
+
+resumir_pares <- function(df, fonte) {
+  df %>%
+    filter(eh_binomio(frug), eh_binomio(planta)) %>%
+    group_by(frug, planta) %>%
+    summarise(n_registros = n(), .groups = "drop") %>%
+    mutate(fonte = fonte)
+}
+
+ler_atfrug_especie <- function(arq = "data/ATLANTIC_frugivory.csv") {
+  read_delim(arq, delim = ";", locale = locale(encoding = "latin1"),
+             col_types = cols(.default = "c"), show_col_types = FALSE) %>%
+    mutate(across(c(Frugivore_Species, Plant_Species), str_squish)) %>%
+    filter(!is.na(Frugivore_Species), !is.na(Plant_Species),
+           Frugivore_Species != "", Plant_Species != "",
+           !Frugivore_Species %in% c("Animal-oriented", "Plant-oriented", "Network study")) %>%
+    mutate(frug   = padronizar_animais(Frugivore_Species),
+           planta = binomio(padronizar_plantas(Plant_Species))) %>%
+    resumir_pares("ATLANTIC-frugivory")
+}
+
+# NeoFrugivory: usa os nomes "current" do próprio banco (Plant_sp_current,
+# vertebrate_sp_current) e depois a mesma padronização das comunidades.
+# Plant_sp_current == "sp" = registro só no nível de gênero (descartado).
+ler_neofrugivory_especie <- function(dir = "data/NeoFrugivory") {
+  ler <- function(f) read_tsv(file.path(dir, f), col_types = cols(.default = "c"), show_col_types = FALSE)
+  vert <- ler("Vertebrates.txt") %>% distinct(vertebrate_sp_paper, .keep_all = TRUE)
+  pl   <- ler("Plants.txt") %>% distinct(Plant_sp_paper, .keep_all = TRUE)
+  ler("Interactions.txt") %>%
+    left_join(vert %>% select(Animal_sp_paper = vertebrate_sp_paper, sp = vertebrate_sp_current),
+              by = "Animal_sp_paper") %>%
+    left_join(pl %>% select(Plant_sp_paper, pl_sp = Plant_sp_current), by = "Plant_sp_paper") %>%
+    mutate(pl_sp = if_else(is.na(pl_sp) | pl_sp %in% c("sp", "NA"), Plant_sp_paper, pl_sp),
+           frug   = padronizar_animais(str_replace_all(coalesce(sp, Animal_sp_paper), "_", " ")),
+           planta = binomio(padronizar_plantas(str_replace_all(pl_sp, "_", " ")))) %>%
+    resumir_pares("NeoFrugivory")
+}
+
+# Fricke et al. 2022 (Science, "The effects of defaunation on plants'
+# capacity to track climate change"; repositório global-dispersal-change):
+# `datasets.for.gbm.RData`, objeto `int.set` — a meta-rede global de
+# Fricke & Svenning 2020. Uma linha por par animal x planta por rede
+# local. Só entram pares com interação observada: outcome == 1, que no
+# arquivo é idêntico a value > 0 (23.896 linhas; conferido em 24/11/2026).
+FRICKE_ARQ        <- "data/datasets.for.gbm.RData"
+FRICKE_OBJ        <- "int.set"
+FRICKE_COL_ANIMAL <- "animal.phylo.id"
+FRICKE_COL_PLANTA <- "plant.phylo.id"
+
+ler_fricke_especie <- function(arq = FRICKE_ARQ, obj = FRICKE_OBJ,
+                               col_animal = FRICKE_COL_ANIMAL, col_planta = FRICKE_COL_PLANTA) {
+  if (!file.exists(arq))
+    stop("Não achei o arquivo do Fricke em '", arq, "'. Copie datasets.for.gbm.RData para data/ ",
+         "ou rode com FONTES sem \"fricke\".", call. = FALSE)
+  e <- new.env()
+  load(arq, envir = e)
+  if (!exists(obj, envir = e, inherits = FALSE))
+    stop("O arquivo não tem o objeto '", obj, "'. Objetos: ", paste(ls(e), collapse = ", "), call. = FALSE)
+  d <- as_tibble(get(obj, envir = e))
+  faltam <- setdiff(c(col_animal, col_planta), names(d))
+  if (length(faltam)) stop("Colunas não encontradas: ", paste(faltam, collapse = ", "),
+                           ". Colunas: ", paste(names(d), collapse = ", "), call. = FALSE)
+  if ("outcome" %in% names(d)) {
+    message("Fricke: usando só outcome == 1"); d <- filter(d, as.character(outcome) == "1")   # outcome é fator: as.numeric() daria o código do nível
+  } else if ("value" %in% names(d)) {
+    message("Fricke: usando só value > 0"); d <- filter(d, as.numeric(as.character(value)) > 0)
+  } else warning("Fricke: sem coluna outcome/value — usando todas as linhas como interação.", call. = FALSE)
+  d %>%
+    transmute(frug   = padronizar_animais(str_replace_all(.data[[col_animal]], "_", " ")),
+              planta = binomio(padronizar_plantas(str_replace_all(.data[[col_planta]], "_", " ")))) %>%
+    resumir_pares("Fricke et al. 2022")
+}
+
+# União das fontes: uma linha por par, com uma coluna lógica por fonte.
+# `fontes` permite rodar sem alguma (ex.: enquanto o Fricke não está em data/).
+ler_interacoes_especie <- function(fontes = c("atfrug", "neo", "fricke")) {
+  leitores <- list(atfrug = ler_atfrug_especie, neo = ler_neofrugivory_especie,
+                   fricke = ler_fricke_especie)
+  bind_rows(map(leitores[fontes], ~ .x())) %>%
+    group_by(frug, planta) %>%
+    summarise(em_atfrug = any(fonte == "ATLANTIC-frugivory"),
+              em_neo    = any(fonte == "NeoFrugivory"),
+              em_fricke = any(fonte == "Fricke et al. 2022"),
+              fontes    = paste(sort(unique(fonte)), collapse = " + "),
+              .groups = "drop")
+}
+
+# Dependência de floresta (IUCN, listas da aluna) — mesma leitura do 07.
+# Devolve uma classe por espécie padronizada:
+#   "só floresta"                   = todos os habitats IUCN são florestais (critério estrito)
+#   "floresta de maior importância" = não é só-floresta, mas floresta é habitat de maior importância
+# Quem não está em nenhuma lista fica fora da tabela (= não dependente ou sem avaliação).
+ler_dependencia_floresta <- function(arq_exclusivas = "data/especies_exclusivas_floresta.csv",
+                                     arq_maior_imp  = "data/especies_floresta_maior_importancia.csv") {
+  # Os dois arquivos têm a coluna `species` (nome da espécie); só ela é usada.
+  ler_lista <- function(arq) {
+    x <- str_squish(read_csv(arq, show_col_types = FALSE)$species)
+    unique(x[!is.na(x) & x != ""])
+  }
+  excl <- unique(na.omit(padronizar_animais(binomio(ler_lista(arq_exclusivas)))))
+  maior <- unique(na.omit(padronizar_animais(binomio(ler_lista(arq_maior_imp)))))
+  bind_rows(tibble(nome = excl, dependencia = "só floresta"),
+            tibble(nome = setdiff(maior, excl), dependencia = "floresta de maior importância"))
+}
+
+plantas_especie_site <- function(com, locs) {
+  filtrar_site(com, locs) %>% filter(group == "plants", eh_binomio(nome)) %>% pull(nome) %>% unique()
+}
+
+rede_site_especie <- function(int_sp, com, locs) {
+  int_sp %>%
+    filter(frug %in% frugivoros_site(com, locs),
+           planta %in% plantas_especie_site(com, locs))
+}
+
+# ------------------------------------------------------------
+# AS DUAS VERSÕES DE REDE (decisão do grupo, 24–25/11/2026)
+# ------------------------------------------------------------
+# Toda análise de rede (06, 07) roda nas duas versões:
+#   especie_genero  = frugívoro espécie x planta GÊNERO, interações só do
+#                     ATLANTIC-frugivory
+#   especie_especie = frugívoro espécie x planta ESPÉCIE, interações do
+#                     ATLANTIC-frugivory + NeoFrugivory + Fricke et al. 2022
+# Nas duas, o par só entra se frugívoro e planta foram registrados no site
+# (comunidades). Sem exceções e sem espécies forçadas.
+# As duas listas de interação usam a mesma coluna `planta`, então o resto
+# do código (matriz, métricas, figura) não precisa saber qual é a versão.
+VERSOES <- c(especie_genero  = "frugívoro espécie x planta gênero (ATLANTIC-frugivory)",
+             especie_especie = "frugívoro espécie x planta espécie (ATLANTIC-frugivory + NeoFrugivory + Fricke)")
+ROTULO_PLANTA <- c(especie_genero = "planta (gênero)", especie_especie = "planta (espécie)")
+
+ler_interacoes_versoes <- function(fontes_especie = c("atfrug", "neo", "fricke")) {
+  list(especie_genero  = ler_interacoes() %>% rename(planta = planta_genero),
+       especie_especie = ler_interacoes_especie(fontes_especie))
+}
+
+rede_site_versao <- function(int, versao, com, locs) {
+  plantas <- switch(versao,
+                    especie_genero  = plantas_site(com, locs),
+                    especie_especie = plantas_especie_site(com, locs),
+                    stop("versão desconhecida: ", versao))
+  int %>%
+    filter(frug %in% frugivoros_site(com, locs), planta %in% plantas) %>%
+    distinct(frug, planta, .keep_all = TRUE)
 }
 
 # ------------------------------------------------------------
@@ -281,36 +411,39 @@ comparar_remocao <- function(B, remover, pool = setdiff(rownames(B), remover),
 # círculos vazios na cor do destaque.
 plot_com_sem <- function(el, destaque, titulo, rotulo_com, rotulo_sem,
                          rotulo_destaque, cor_destaque = "#e63946",
-                         rotular = TRUE, seed = 1) {
-  el <- distinct(el, frug, planta_genero)
+                         rotular = TRUE, seed = 1, rotulo_planta = NULL) {
+  # aceita as duas versões de rede: coluna `planta` (espécie ou gênero) ou planta_genero
+  if (!"planta" %in% names(el)) el <- rename(el, planta = planta_genero)
+  if (is.null(rotulo_planta)) rotulo_planta <- "planta"
+  el <- distinct(el, frug, planta)
   g <- graph_from_data_frame(el, directed = FALSE)
   set.seed(seed)
   lay <- layout_with_fr(g)
   nos <- tibble(nome = V(g)$name, x = lay[, 1], y = lay[, 2]) %>%
     mutate(tipo = case_when(nome %in% destaque          ~ rotulo_destaque,
-                            nome %in% el$planta_genero  ~ "planta (gênero)",
+                            nome %in% el$planta         ~ rotulo_planta,
                             TRUE                        ~ "frugívoro"))
   arestas <- el %>%
     left_join(select(nos, frug = nome, x, y), by = "frug") %>%
-    left_join(select(nos, planta_genero = nome, xend = x, yend = y), by = "planta_genero") %>%
+    left_join(select(nos, planta = nome, xend = x, yend = y), by = "planta") %>%
     mutate(destacada = frug %in% destaque)
 
   sobram <- el %>% filter(!frug %in% destaque)
-  orfas  <- setdiff(el$planta_genero, sobram$planta_genero)
+  orfas  <- setdiff(el$planta, sobram$planta)
   lv <- c(rotulo_com, rotulo_sem)
 
   a <- bind_rows(mutate(arestas, painel = rotulo_com),
                  mutate(filter(arestas, !destacada), painel = rotulo_sem)) %>%
     mutate(painel = factor(painel, lv)) %>% arrange(destacada)
   n <- bind_rows(mutate(nos, painel = rotulo_com),
-                 nos %>% filter(nome %in% c(sobram$frug, sobram$planta_genero)) %>% mutate(painel = rotulo_sem),
+                 nos %>% filter(nome %in% c(sobram$frug, sobram$planta)) %>% mutate(painel = rotulo_sem),
                  nos %>% filter(nome %in% orfas) %>%
                    mutate(painel = rotulo_sem, tipo = "planta sem dispersor")) %>%
     mutate(painel = factor(painel, lv)) %>%
     arrange(tipo %in% c(rotulo_destaque, "planta sem dispersor"))   # destaque desenhado por cima
 
   cores  <- setNames(c("grey45", "#2c7a4b", cor_destaque, cor_destaque),
-                     c("frugívoro", "planta (gênero)", rotulo_destaque, "planta sem dispersor"))
+                     c("frugívoro", rotulo_planta, rotulo_destaque, "planta sem dispersor"))
   formas <- setNames(c(16, 15, 16, 1), names(cores))
   tam    <- setNames(c(1.6, 1.4, 3.5, 2.2), names(cores))
 
