@@ -36,7 +36,8 @@ reintroduzidas <- tribble(
   "Ramphastos vitellinus",    "tucano-de-bico-preto (R. v. ariel)",
   "Dasyprocta leporina",      "cutia",
   "Alouatta guariba",         "bugio-ruivo",
-  "Chelonoidis denticulatus", "jabuti"
+  "Chelonoidis denticulatus", "jabuti",
+  "Ara ararauna",             "arara caninde"
 ) %>%
   # se o GBIF não achar o nome, mantém o original (em vez de virar NA)
   mutate(nome = coalesce(padronizar_animais(nome), nome))
@@ -46,19 +47,19 @@ com <- ler_comunidades()
 ints <- ler_interacoes_versoes()   # list(especie_genero, especie_especie)
 
 # Quais sites entram na rede?
-# pnt <- sites$inside_pnt # para rede apenas com PNT
-SITES_06 <- sites$rio_total # para todo o rio, dentro e fora de uc
+pnt <- sites$inside_pnt # para rede apenas com PNT
+rio <- sites$rio_total # para todo o rio, dentro e fora de uc
 
 # ------------------------------------------------------------
 # 1. Redes COM reintroduzidas (uma por versão)
 # ------------------------------------------------------------
-redes <- imap(ints, ~ rede_site_versao(.x, .y, com, SITES_06))
+redes <- imap(ints, ~ rede_site_versao(.x, .y, com, pnt))
 
 # Checando se as reintroduzidas estao presentes nas redes:
 presenca <- imap_dfr(redes, function(el, v) {
   reintroduzidas %>%
     mutate(versao = v,
-           registrada_site = nome %in% frugivoros_site(com, SITES_06),
+           registrada_site = nome %in% frugivoros_site(com, pnt),
            na_rede = nome %in% el$frug)
 })
 print(presenca)
@@ -68,7 +69,7 @@ if (nrow(fora))
           paste(fora$nome, " [", fora$versao, "]", sep = "", collapse = ", "), call. = FALSE)
 
 iwalk(redes, ~ write_csv(.x %>% mutate(reintroduzida = frug %in% reintroduzidas$nome),
-                         paste0("outputs/06_rede_rio_com_reintroduzidas_", .y, ".csv")))
+                         paste0("outputs/06_rede_pnt_com_reintroduzidas_", .y, ".csv")))
 
 # ------------------------------------------------------------
 # 2. Métricas com vs sem (todas juntas e cada uma sozinha), por versão
@@ -99,7 +100,7 @@ metricas <- imap_dfr(redes, function(el, v) {
 }, .progress = TRUE)
 print(metricas %>% select(versao, cenario, metrica, com, sem, delta, z, p_nulo_maior_igual),
       n = Inf, width = Inf)
-write_csv(metricas, "outputs/06_metricas_com_sem_reintroduzidas.csv")
+write_csv(metricas, "outputs/06_metricas_com_sem_reintroduzidas_pnt.csv")
 
 # ------------------------------------------------------------
 # 3. Contribuição de cada reintroduzida, por versão
@@ -124,7 +125,21 @@ contribuicao <- imap_dfr(redes, function(el, v) {
     unnest(tab)
 })
 print(contribuicao, width = Inf)
-write_csv(contribuicao, "outputs/06_contribuicao_por_reintroduzida.csv")
+write_csv(contribuicao, "outputs/06_contribuicao_por_reintroduzida_pnt.csv")
+
+n_plantas_comunidade <- c(
+  especie_genero  = length(plantas_site(com, pnt)),
+  especie_especie = length(plantas_especie_site(com, pnt)))
+
+perda_plantas <- metricas %>%
+  filter(metrica == "plantas_com_dispersor") %>%
+  transmute(versao, cenario,
+            plantas_rede       = com,
+            plantas_perdidas   = delta,
+            prop_rede          = delta / com,
+            z, p_nulo_maior_igual, plantas_orfas)
+print(perda_plantas, width = Inf)
+write_csv(perda_plantas, "outputs/06_perda_plantas_reintroduzidas_pnt.csv")
 
 # ------------------------------------------------------------
 # 4. Figuras (uma por versão)
@@ -134,7 +149,7 @@ iwalk(redes, function(el, v) {
                     titulo = paste0("Rede de frugivoria do Parque Nacional da Tijuca\n", VERSOES[[v]]),
                     rotulo_com = "Com as reintroduzidas", rotulo_sem = "Sem as reintroduzidas",
                     rotulo_destaque = "reintroduzida", rotulo_planta = ROTULO_PLANTA[[v]])
-  arq <- paste0("figures/06_rede_rio_reintroduzidas_", v)
+  arq <- paste0("figures/06_rede_pnt_reintroduzidas_", v)
   ggsave(paste0(arq, ".png"), p, width = 14, height = 7.5, dpi = 300, bg = "white")
 })
 
